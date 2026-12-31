@@ -3,6 +3,7 @@ package cmd
 import (
 	"bufio"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -73,6 +74,7 @@ import (
 	"github.com/CosmWasm/wasmd/x/wasm"
 	wasmkeeper "github.com/CosmWasm/wasmd/x/wasm/keeper"
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
+	cwengine "github.com/iqlusioninc/safe_cosmwasm/go/engine"
 
 	"github.com/joho/godotenv"
 
@@ -916,6 +918,12 @@ func initRootCmd(rootCmd *cobra.Command, encodingConfig params.EncodingConfig, t
 	rootCmd.AddCommand(rosettaCmd.RosettaCommand(encodingConfig.InterfaceRegistry, encodingConfig.Marshaler))
 }
 
+const (
+	FlagSafeCosmWasmSocket     = "safe-cosmwasm-socket"
+	FlagSafeCosmWasmCodeDir    = "safe-cosmwasm-code-dir"
+	FlagSafeCosmWasmEngineHash = "safe-cosmwasm-engine-hash"
+)
+
 func addModuleInitFlags(startCmd *cobra.Command) {
 	// x/crisis was removed in v33. Keep accepting its start flag so existing node start scripts keep
 	// working; it has no effect.
@@ -925,6 +933,9 @@ func addModuleInitFlags(startCmd *cobra.Command) {
 	}
 	wasm.AddModuleInitFlags(startCmd)
 	startCmd.Flags().Bool(FlagRejectConfigDefaults, false, "Reject some select recommended default values from being automatically set in the config.toml and app.toml")
+	startCmd.Flags().String(FlagSafeCosmWasmSocket, "", "Unix socket path for the safe_cosmwasm launcher daemon (env: SAFE_COSMWASM_SOCKET); when unset, libwasmvm is used")
+	startCmd.Flags().String(FlagSafeCosmWasmCodeDir, "", "Directory for safe_cosmwasm engine's wasm code copies (default: <home>/data/safe-cosmwasm-code)")
+	startCmd.Flags().String(FlagSafeCosmWasmEngineHash, "", "Expected 32-byte hex engine hash reported by the safe_cosmwasm launcher")
 }
 
 // CmdListQueries list all available modules' queries
@@ -1067,6 +1078,42 @@ func newApp(logger log.Logger, db cosmosdb.DB, traceStore io.Writer, appOpts ser
 		wasmOpts = append(wasmOpts, wasmkeeper.WithVMCacheMetrics(prometheus.DefaultRegisterer))
 	}
 
+	var wasmApp *osmosis.OsmosisApp
+	safeSocket := cast.ToString(appOpts.Get(FlagSafeCosmWasmSocket))
+	if safeSocket == "" {
+		safeSocket = os.Getenv("SAFE_COSMWASM_SOCKET")
+	}
+	if safeSocket != "" {
+		safeCodeDir := cast.ToString(appOpts.Get(FlagSafeCosmWasmCodeDir))
+		if safeCodeDir == "" {
+			safeCodeDir = filepath.Join(homeDir, "data", "safe-cosmwasm-code")
+		}
+		var engineHash [32]byte
+		if hashHex := strings.TrimSpace(cast.ToString(appOpts.Get(FlagSafeCosmWasmEngineHash))); hashHex != "" {
+			raw, err := hex.DecodeString(strings.TrimPrefix(hashHex, "0x"))
+			if err != nil || len(raw) != len(engineHash) {
+				panic(fmt.Errorf("invalid --%s %q: expected 64 hex characters", FlagSafeCosmWasmEngineHash, hashHex))
+			}
+			copy(engineHash[:], raw)
+		}
+		eng, err := cwengine.New(cwengine.Config{
+			Socket:        safeSocket,
+			CodeDir:       safeCodeDir,
+			EngineHash:    engineHash,
+			GasMultiplier: wasmtypes.DefaultGasMultiplier,
+			GasConfig:     storetypes.KVGasConfig(),
+			StoreKey: func() storetypes.StoreKey {
+				return wasmApp.GetKey(wasmtypes.StoreKey)
+			},
+			OnFault: cwengine.Halt,
+		})
+		if err != nil {
+			panic(fmt.Errorf("initializing safe_cosmwasm engine: %w", err))
+		}
+		wasmOpts = append(wasmOpts, wasmkeeper.WithWasmEngine(eng))
+		logger.Info("using safe_cosmwasm WasmEngine", "socket", safeSocket, "code_dir", safeCodeDir)
+	}
+
 	fastNodeModuleWhitelist := server.ParseModuleWhitelist(appOpts)
 
 	baseAppOptions := []func(*baseapp.BaseApp){
@@ -1091,13 +1138,14 @@ func newApp(logger log.Logger, db cosmosdb.DB, traceStore io.Writer, appOpts ser
 		baseAppOptions = append(baseAppOptions, baseapp.SetStoreLoader(upgradetypes.UpgradeStoreLoader(version, &v23.Upgrade.StoreUpgrades)))
 	}
 
-	return osmosis.NewOsmosisApp(
+	wasmApp = osmosis.NewOsmosisApp(
 		logger, db, traceStore, true, skipUpgradeHeights,
 		cast.ToString(appOpts.Get(flags.FlagHome)),
 		appOpts,
 		wasmOpts,
 		baseAppOptions...,
 	)
+	return wasmApp
 }
 
 // newTestnetApp starts by running the normal newApp method. From there, the app interface returned is modified in order
